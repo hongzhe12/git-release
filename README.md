@@ -26,8 +26,8 @@ python release_tui.py /path/to/repository --baseline main
 | `Enter` | 切换到当前分支 |
 | `m` | 将所选分支合并到当前分支 |
 | `r` | 基于发布基线创建 `release-YYYYMMDD` 并合并所选分支 |
-| `x` | 在当前分支执行仓库根目录的 `build.sh` |
 | `b` / `c` / `l` | 打开分支、提交记录、本次会话日志 |
+| `Esc` | 从提交或日志返回分支列表 |
 | `s` | 刷新 Git 状态 |
 | `q` | 退出 |
 

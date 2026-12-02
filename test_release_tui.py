@@ -12,7 +12,6 @@ from release_tui import (
     current_branch,
     merge_branches,
     recent_commits,
-    run_build,
 )
 
 
@@ -84,21 +83,6 @@ class GitOperationTests(GitTestCase):
             ["feature/orders", "stable"],
         )
 
-    def test_run_build_streams_output(self):
-        script = self.repo / "build.sh"
-        script.write_text(
-            "#!/bin/sh\nset -eu\necho building\necho complete\n",
-            encoding="utf-8",
-        )
-        script.chmod(0o755)
-        output = []
-
-        code = run_build(self.repo, output.append)
-
-        self.assertEqual(code, 0)
-        self.assertEqual(output, ["building", "complete"])
-
-
 class TuiTests(GitTestCase, unittest.IsolatedAsyncioTestCase):
     async def test_branch_table_and_footer_render(self):
         app = ReleaseWorkbench(self.repo)
@@ -128,6 +112,24 @@ class TuiTests(GitTestCase, unittest.IsolatedAsyncioTestCase):
             await pilot.press("space")
             self.assertEqual(app.selected_branches, {"feature/orders"})
 
+    async def test_x_shortcut_does_not_run_build_script(self):
+        script = self.repo / "build.sh"
+        script.write_text(
+            "#!/bin/sh\ntouch build-ran\n",
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+        app = ReleaseWorkbench(self.repo)
+
+        async with app.run_test(size=(120, 36)) as pilot:
+            for _ in range(40):
+                await pilot.pause(0.05)
+                if app.query_one("#list", DataTable).row_count:
+                    break
+            await pilot.press("x")
+            await pilot.pause(0.3)
+            self.assertFalse((self.repo / "build-ran").exists())
+
     async def test_tui_switches_between_branches_commits_and_logs(self):
         app = ReleaseWorkbench(self.repo)
 
@@ -145,13 +147,7 @@ class TuiTests(GitTestCase, unittest.IsolatedAsyncioTestCase):
             await pilot.press("b")
             self.assertEqual(app.mode, "branches")
 
-    async def test_build_runs_in_background_and_streams_log(self):
-        script = self.repo / "build.sh"
-        script.write_text(
-            "#!/bin/sh\nsleep 0.3\necho build-done\n",
-            encoding="utf-8",
-        )
-        script.chmod(0o755)
+    async def test_escape_returns_from_logs_to_branches(self):
         app = ReleaseWorkbench(self.repo)
 
         async with app.run_test(size=(120, 36)) as pilot:
@@ -159,18 +155,10 @@ class TuiTests(GitTestCase, unittest.IsolatedAsyncioTestCase):
                 await pilot.pause(0.05)
                 if app.query_one("#list", DataTable).row_count:
                     break
-            await pilot.press("x")
-            await pilot.press("b")
+            await pilot.press("l")
+            self.assertEqual(app.mode, "logs")
+            await pilot.press("escape")
             self.assertEqual(app.mode, "branches")
-            for _ in range(40):
-                await pilot.pause(0.05)
-                if not app.busy:
-                    break
-            await pilot.pause(0.2)
-            self.assertIn(
-                "build-done",
-                [line for _, line in app.operation_logs],
-            )
 
     async def test_release_action_uses_selected_branches(self):
         app = ReleaseWorkbench(self.repo)

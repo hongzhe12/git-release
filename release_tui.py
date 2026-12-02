@@ -122,26 +122,6 @@ def create_release(repo, branches, baseline="stable", log=None):
     return name
 
 
-def run_build(repo, output, script="build.sh"):
-    path = Path(repo) / script
-    if not path.is_file():
-        raise GitError(f"Build script not found: {path}")
-    process = subprocess.Popen(
-        ["/bin/sh", str(path)],
-        cwd=repo,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        bufsize=1,
-    )
-    for line in iter(process.stdout.readline, ""):
-        output(line.rstrip("\n"))
-    process.stdout.close()
-    return process.wait()
-
-
 class ReleaseWorkbench(App):
     TITLE = "Git Release"
     SUB_TITLE = "terminal release workbench"
@@ -205,6 +185,7 @@ class ReleaseWorkbench(App):
     """
 
     BINDINGS = [
+        Binding("escape", "show_branches", "Back", priority=True),
         Binding("b", "show_branches", "Branches"),
         Binding("c", "show_commits", "Commits"),
         Binding("l", "show_logs", "Logs"),
@@ -212,7 +193,6 @@ class ReleaseWorkbench(App):
         Binding("enter", "checkout", "Checkout", priority=True),
         Binding("m", "merge", "Merge"),
         Binding("r", "release", "Release"),
-        Binding("x", "build", "Build"),
         Binding("s", "refresh", "Refresh"),
         Binding("q", "quit", "Quit", priority=True),
     ]
@@ -460,14 +440,6 @@ class ReleaseWorkbench(App):
                 baseline=self.baseline,
                 log=self.log_from_worker,
             ),
-        )
-
-    def action_build(self):
-        if self.busy:
-            return
-        self.start_operation(
-            "Build",
-            lambda: run_build(self.repo, self.log_from_worker),
         )
 
     def action_refresh(self):
