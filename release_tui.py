@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import subprocess
-from collections import deque
 from datetime import datetime
 from pathlib import Path
 
@@ -11,7 +10,7 @@ from textual import work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
-from textual.widgets import DataTable, Footer, Header, RichLog, Static
+from textual.widgets import DataTable, Footer, Header, Input, RichLog, Static
 
 
 class GitError(RuntimeError):
@@ -58,31 +57,23 @@ def working_tree(repo):
     return [line for line in run_git(repo, "status", "--short").stdout.splitlines()]
 
 
-def recent_commits(repo, ref="HEAD", limit=100):
+def git_log(repo, limit=200):
     result = run_git(
         repo,
         "log",
+        "--all",
+        "--decorate=short",
+        "--oneline",
         f"-n{limit}",
-        "--format=%h%x1f%an%x1f%s",
-        ref,
         "--",
     )
-    return [
-        (
-            commit_hash,
-            subject,
-            author,
-        )
-        for commit_hash, author, subject in (
-            line.split("\x1f", 2) for line in result.stdout.splitlines() if line
-        )
-    ]
+    return result.stdout.splitlines()
 
 
 def merge_branches(repo, branches, log=None):
     for branch in branches:
         try:
-            run_git(repo, "merge", "--no-edit", branch, log=log)
+            run_git(repo, "merge", "--no-edit", "--no-ff", branch, log=log)
         except GitError as exc:
             conflicts = run_git(
                 repo,
@@ -93,6 +84,29 @@ def merge_branches(repo, branches, log=None):
             ).stdout.strip()
             detail = f"\nConflicts:\n{conflicts}" if conflicts else ""
             raise GitError(f"{exc}{detail}") from exc
+
+
+def undo_merge(repo, branch, before, after, log=None):
+    if current_branch(repo) != branch:
+        raise GitError("Current branch changed; cannot undo merge.")
+    merging = run_git(
+        repo,
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        "MERGE_HEAD",
+        check=False,
+    ).returncode == 0
+    if merging:
+        run_git(repo, "merge", "--abort", log=log)
+    else:
+        if not after:
+            raise GitError("No completed merge to undo.")
+        if run_git(repo, "rev-parse", "HEAD").stdout.strip() != after:
+            raise GitError("Branch changed after merge; cannot undo.")
+        if working_tree(repo):
+            raise GitError("Working tree is not clean.")
+    run_git(repo, "reset", "--hard", before, log=log)
 
 
 def release_name(repo):
@@ -115,10 +129,20 @@ def release_name(repo):
 def create_release(repo, branches, baseline="stable", log=None):
     if not branches:
         raise GitError("Select at least one branch.")
+    original = current_branch(repo)
+    if not original:
+        raise GitError("Checkout a branch before creating a release.")
+    if working_tree(repo):
+        raise GitError("Working tree is not clean.")
     name = release_name(repo)
-    run_git(repo, "switch", baseline, log=log)
-    run_git(repo, "switch", "-c", name, log=log)
-    merge_branches(repo, branches, log=log)
+    run_git(repo, "switch", "-c", name, baseline, log=log)
+    try:
+        merge_branches(repo, branches, log=log)
+    except GitError:
+        run_git(repo, "merge", "--abort", check=False)
+        run_git(repo, "switch", original, check=False)
+        run_git(repo, "branch", "-D", name, check=False)
+        raise
     return name
 
 
@@ -154,6 +178,14 @@ class ReleaseWorkbench(App):
         width: 1fr;
         min-width: 34;
     }
+    #filter {
+        display: none;
+        height: 3;
+        border: solid #263241;
+    }
+    #filter.visible {
+        display: block;
+    }
     DataTable {
         height: 1fr;
         background: #0b0f14;
@@ -187,12 +219,14 @@ class ReleaseWorkbench(App):
     BINDINGS = [
         Binding("escape", "show_branches", "Back", priority=True),
         Binding("b", "show_branches", "Branches"),
-        Binding("c", "show_commits", "Commits"),
-        Binding("l", "show_logs", "Logs"),
+        Binding("slash", "filter_branches", "Filter"),
+        Binding("c", "checkout", "Checkout"),
+        Binding("l", "show_git_log", "Git Log"),
         Binding("space", "toggle_branch", "Select", priority=True),
-        Binding("enter", "checkout", "Checkout", priority=True),
+        Binding("enter", "toggle_branch", "Select"),
         Binding("m", "merge", "Merge"),
         Binding("r", "release", "Release"),
+        Binding("u", "undo", "Undo"),
         Binding("s", "refresh", "Refresh"),
         Binding("q", "quit", "Quit", priority=True),
     ]
@@ -203,19 +237,25 @@ class ReleaseWorkbench(App):
         self.baseline = baseline
         self.mode = "branches"
         self.branches = []
-        self.commits = []
         self.selected_branches = set()
         self.current = ""
         self.status_lines = []
-        self.operation_logs = deque(maxlen=2000)
+        self.branch_filter = ""
+        self.git_log_lines = []
         self.busy = False
         self.failed_to_load = ""
+        self.undo_merge = None
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
         yield Static("Loading repository...", id="status")
         with Horizontal(id="body"):
             with Vertical(id="list-pane"):
+                yield Input(
+                    placeholder="Filter branches...",
+                    id="filter",
+                    disabled=True,
+                )
                 yield DataTable(id="list", cursor_type="row")
             with Vertical(id="detail-pane"):
                 yield Static(id="details")
@@ -228,6 +268,7 @@ class ReleaseWorkbench(App):
             "BRANCH",
             "CURRENT",
         )
+        self.query_one("#list", DataTable).focus()
         self.load_data()
         self.set_interval(3, self.action_refresh)
 
@@ -238,11 +279,7 @@ class ReleaseWorkbench(App):
         return table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value
 
     def write_log(self, line):
-        stamp = datetime.now().strftime("%H:%M:%S")
-        self.operation_logs.append((stamp, line))
         self.query_one("#live", RichLog).write(line)
-        if self.mode == "logs":
-            self.render_table()
 
     def log_from_worker(self, line):
         self.call_from_thread(self.write_log, line)
@@ -253,7 +290,6 @@ class ReleaseWorkbench(App):
             branches = branch_names(self.repo)
             current = current_branch(self.repo)
             status = working_tree(self.repo)
-            commits = recent_commits(self.repo, current or "HEAD")
         except Exception as exc:
             self.call_from_thread(self.show_load_error, str(exc))
             return
@@ -262,7 +298,6 @@ class ReleaseWorkbench(App):
             branches,
             current,
             status,
-            commits,
         )
 
     def show_load_error(self, message):
@@ -272,12 +307,12 @@ class ReleaseWorkbench(App):
         )
         self.write_log(message)
 
-    def apply_data(self, branches, current, status, commits):
+    def apply_data(self, branches, current, status):
         self.failed_to_load = ""
         self.branches = branches
+        self.selected_branches.intersection_update(branches)
         self.current = current
         self.status_lines = status
-        self.commits = commits
         state = "dirty" if status else "clean"
         state_style = "bold yellow" if status else "bold green"
         line = Text.assemble(
@@ -302,7 +337,12 @@ class ReleaseWorkbench(App):
         table.clear(columns=True)
         if self.mode == "branches":
             table.add_columns("SEL", "BRANCH", "")
-            for branch in self.branches:
+            branches = [
+                branch
+                for branch in self.branches
+                if self.branch_filter.casefold() in branch.casefold()
+            ]
+            for branch in branches:
                 marker = "●" if branch in self.selected_branches else "○"
                 style = (
                     "bold green"
@@ -317,22 +357,12 @@ class ReleaseWorkbench(App):
                     Text("HEAD" if branch == self.current else "", style="green"),
                     key=branch,
                 )
-        elif self.mode == "commits":
-            table.add_columns("HASH", "AUTHOR", "SUBJECT")
-            for commit_hash, subject, author in self.commits:
-                table.add_row(
-                    Text(commit_hash, style="cyan"),
-                    Text(author),
-                    Text(subject),
-                    key=commit_hash,
-                )
+        elif self.mode == "git_log":
+            table.add_columns("GIT LOG")
+            for line in self.git_log_lines:
+                table.add_row(Text(line))
         else:
-            table.add_columns("TIME", "LOG")
-            for stamp, line in self.operation_logs:
-                table.add_row(
-                    Text(stamp, style="#6f8297"),
-                    Text(line),
-                )
+            table.add_columns("BRANCH")
         if table.row_count:
             index = 0
             if selected_key:
@@ -346,27 +376,22 @@ class ReleaseWorkbench(App):
     def update_details(self):
         details = self.query_one("#details", Static)
         if self.mode == "branches":
-            key = self.current_branch_key()
             changed = "\n".join(self.status_lines) or "clean"
             selected = ", ".join(sorted(self.selected_branches)) or "none"
             text = Text()
             text.append("BRANCH\n", style="bold #6f8297")
-            text.append(f"{key or '-'}\n\n", style="bold cyan")
+            text.append(f"{self.current or '-'}\n\n", style="bold cyan")
             text.append("SELECTED\n", style="bold #6f8297")
             text.append(f"{selected}\n\n")
             text.append("WORKTREE\n", style="bold #6f8297")
             text.append(changed)
-        elif self.mode == "commits":
-            key = self.current_branch_key()
-            commit = next((row for row in self.commits if row[0] == key), None)
+        elif self.mode == "git_log":
             text = Text()
-            text.append("COMMIT\n", style="bold #6f8297")
-            if commit:
-                text.append(f"{commit[0]}\n\n", style="bold cyan")
-                text.append(f"{commit[1]}\n\n")
-                text.append(f"Author: {commit[2]}")
+            text.append("GIT LOG\n\n", style="bold #6f8297")
+            text.append("All branches\n\n")
+            text.append(f"{len(self.git_log_lines)} commits")
         else:
-            text = Text("SESSION LOG\n\n", style="bold #6f8297")
+            text = Text("BRANCHES\n\n", style="bold #6f8297")
         details.update(text)
 
     def switch_mode(self, mode):
@@ -374,13 +399,51 @@ class ReleaseWorkbench(App):
         self.render_table(preserve_cursor=False)
 
     def action_show_branches(self):
+        filter_input = self.query_one("#filter", Input)
+        filter_input.value = ""
+        self.branch_filter = ""
+        filter_input.remove_class("visible")
+        filter_input.disabled = True
+        self.query_one("#list", DataTable).focus()
         self.switch_mode("branches")
 
-    def action_show_commits(self):
-        self.switch_mode("commits")
+    def action_filter_branches(self):
+        if self.mode != "branches":
+            return
+        filter_input = self.query_one("#filter", Input)
+        filter_input.disabled = False
+        filter_input.add_class("visible")
+        filter_input.focus()
 
-    def action_show_logs(self):
-        self.switch_mode("logs")
+    def on_input_changed(self, event: Input.Changed):
+        if event.input.id == "filter":
+            self.branch_filter = event.value
+            if self.mode == "branches":
+                self.render_table(preserve_cursor=False)
+
+    def on_input_submitted(self, event: Input.Submitted):
+        if event.input.id == "filter":
+            self.query_one("#list", DataTable).focus()
+
+    def on_data_table_row_selected(self, event: DataTable.RowSelected):
+        self.action_toggle_branch()
+
+    def action_show_git_log(self):
+        self.switch_mode("git_log")
+        self.load_git_log()
+
+    @work(thread=True, exclusive=True)
+    def load_git_log(self):
+        try:
+            lines = git_log(self.repo)
+        except Exception as exc:
+            self.call_from_thread(self.show_load_error, str(exc))
+            return
+        self.call_from_thread(self.apply_git_log, lines)
+
+    def apply_git_log(self, lines):
+        self.git_log_lines = lines
+        self.render_table(preserve_cursor=False)
 
     def action_toggle_branch(self):
         if self.mode != "branches":
@@ -399,6 +462,7 @@ class ReleaseWorkbench(App):
             return
         branch = self.current_branch_key()
         if branch:
+            self.undo_merge = None
             self.start_operation(
                 f"Checkout {branch}",
                 lambda: run_git(
@@ -415,12 +479,39 @@ class ReleaseWorkbench(App):
         if not self.selected_branches:
             self.notify("Select branches with Space first.", severity="warning")
             return
+        if working_tree(self.repo):
+            self.notify("Commit or stash changes before merging.", severity="warning")
+            return
+        branch = current_branch(self.repo)
+        if not branch:
+            self.notify("Checkout a branch before merging.", severity="warning")
+            return
         branches = sorted(self.selected_branches)
+        before = run_git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        self.undo_merge = (branch, before, None)
         self.start_operation(
             "Merge " + ", ".join(branches),
             lambda: merge_branches(
                 self.repo,
                 branches,
+                log=self.log_from_worker,
+            ),
+        )
+
+    def action_undo(self):
+        if self.busy:
+            return
+        if not self.undo_merge:
+            self.notify("Nothing to undo.", severity="warning")
+            return
+        branch, before, after = self.undo_merge
+        self.start_operation(
+            "Undo merge",
+            lambda: undo_merge(
+                self.repo,
+                branch,
+                before,
+                after,
                 log=self.log_from_worker,
             ),
         )
@@ -431,6 +522,7 @@ class ReleaseWorkbench(App):
         if not self.selected_branches:
             self.notify("Select branches with Space first.", severity="warning")
             return
+        self.undo_merge = None
         branches = sorted(self.selected_branches)
         self.start_operation(
             "Create release",
@@ -444,7 +536,10 @@ class ReleaseWorkbench(App):
 
     def action_refresh(self):
         if not self.busy:
-            self.load_data()
+            if self.mode == "git_log":
+                self.load_git_log()
+            else:
+                self.load_data()
 
     def start_operation(self, label, operation):
         self.busy = True
@@ -465,6 +560,12 @@ class ReleaseWorkbench(App):
             self.call_from_thread(self.finish_operation, label, True, detail)
 
     def finish_operation(self, label, success, detail):
+        if success and label.startswith("Merge ") and self.undo_merge:
+            branch, before, _ = self.undo_merge
+            after = run_git(self.repo, "rev-parse", "HEAD").stdout.strip()
+            self.undo_merge = (branch, before, after)
+        elif success and label == "Undo merge":
+            self.undo_merge = None
         self.busy = False
         self.write_log(("OK " if success else "ERROR ") + label + detail)
         self.notify(label + detail, severity="information" if success else "error")
