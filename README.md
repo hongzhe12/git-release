@@ -2,7 +2,7 @@
 
 轻量、键盘优先的终端 Git 发布工具。直接调用本机 `git`，不使用数据库或 Web 服务。
 
-## 安装与运行
+## 源码运行
 
 需要 Windows 已安装 Python 3.9+ 和 Git for Windows，建议使用 Windows Terminal。
 
@@ -10,8 +10,8 @@
 cd C:\path\to\release-workbench
 py -3 -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install -e .
-release-tui C:\path\to\repository
+python -m pip install -r requirements.txt
+python release_tui.py C:\path\to\repository
 ```
 
 如果 PowerShell 禁止运行激活脚本，先仅对当前窗口放开：
@@ -23,55 +23,35 @@ Set-ExecutionPolicy -Scope Process Bypass
 发布基线默认为 `stable`，可指定其他分支：
 
 ```powershell
-release-tui C:\path\to\repository --baseline main
+python release_tui.py C:\path\to\repository --baseline main
 ```
 
-## Windows 离线安装
+## 构建 Windows 可执行文件
 
-离线机器必须同时拥有运行依赖和构建依赖。`requirements.txt` 只包含运行依赖，因此准备 wheel 时还要下载 `pip`、`setuptools` 和 `wheel`。
-
-在一台能够联网的 Windows 机器上准备 wheel。准备机器和离线机器必须使用相同的 Python 次版本和 CPU 架构，例如都使用 Python 3.12 x64：
+Nuitka 不能从 macOS 交叉编译 Windows 程序，必须在 Windows 上构建。构建机需要 Python 3.9+ 和网络连接。
 
 ```powershell
 cd C:\path\to\release-workbench
-py -3.12 -m pip download -d wheels --only-binary=:all: -r requirements.txt
-py -3.12 -m pip download -d wheels --only-binary=:all: pip "setuptools>=64" wheel
+powershell -ExecutionPolicy Bypass -File .\build_windows.ps1
 ```
 
-将整个项目目录复制到离线机器，必须包含 `wheels/`，然后在离线机器执行：
-
-```powershell
-cd C:\path\to\release-workbench
-py -3.12 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-
-python -m pip install --no-index --find-links wheels --upgrade pip setuptools wheel
-python -m pip install --no-index --find-links wheels --no-build-isolation -e .
-
-release-tui --help
-```
-
-安装完成后，`release-tui` 是当前 Python 环境中的命令行程序。激活该虚拟环境后，可以在任意目录运行：
-
-```powershell
-release-tui C:\path\to\git-repository
-```
-
-`-e .` 使用可编辑安装，命令会引用当前源码目录。不要删除或移动 `release-workbench` 源码目录，否则已安装的 `release-tui` 会失效。
-
-如果要在不激活虚拟环境时也从任意目录运行，将下面的目录加入 Windows 用户环境变量 `Path`：
+构建脚本会创建独立的 `.venv-build` 环境，并生成：
 
 ```text
-C:\path\to\release-workbench\.venv\Scripts
+dist\release-tui.exe
 ```
 
-重新打开 PowerShell 后直接执行：
+把 `release-tui.exe` 复制到目标 Windows 机器即可。目标机器不需要 Python，也不需要复制源码或 wheel 目录，但必须安装 Git for Windows。
+
+```powershell
+.\release-tui.exe C:\path\to\git-repository
+```
+
+要让它成为全局命令，将 `release-tui.exe` 放到固定目录，并把该目录加入 Windows 用户环境变量 `Path`。重新打开 PowerShell 后运行：
 
 ```powershell
 release-tui C:\path\to\git-repository
 ```
-
-如果安装时仍访问网络，检查 `wheels/` 是否包含全部依赖，并确认安装命令使用了 `--no-index --find-links wheels`。
 
 ## 快捷键
 
